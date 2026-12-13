@@ -135,14 +135,13 @@ async function main() {
 
   // Feed + pagination walk (no dup ids)
   let firstPostId = null;
-  let firstPostAuthor = null;
   {
     const r = await req(demoJar, "GET", "/api/feed?limit=5");
     assert(r.status === 200 && Array.isArray(r.json?.data?.posts), "GET /api/feed 200 posts[]", `${r.status}`);
     const posts = r.json.data.posts;
     assert(posts.length > 0, "feed non-empty after seed", `len=${posts.length}`);
     firstPostId = posts[0].id;
-    firstPostAuthor = posts[0].author.username;
+    void posts[0].author.username;
     const seen = new Set(posts.map((p) => p.id));
     let cursor = r.json.data.nextCursor;
     let guard = 0;
