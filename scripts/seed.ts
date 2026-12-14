@@ -13,6 +13,7 @@ import {
   Notification,
   Conversation,
   Message,
+  Collection,
   SCENES,
   FILTERS,
   type SceneName,
@@ -394,6 +395,39 @@ async function main() {
     await User.updateOne({ _id: id }, { $set: { postCount: count } });
   }
 
+  // Saved collections for the demo owner (issue #8): two named collections
+  // with filed saves. "Travel inspo" is shared (visible on her profile).
+  const collectionSeeds: { key: string; title: string; isShared: boolean; postIdxs: number[] }[] = [
+    { key: "collection:maya:travel-inspo", title: "Travel inspo", isShared: true, postIdxs: [2, 10, 18, 26] },
+    { key: "collection:maya:golden-hour", title: "Golden hour", isShared: false, postIdxs: [0, 8, 16, 24, 32] },
+  ];
+  for (const cs of collectionSeeds) {
+    let collectionId: Types.ObjectId;
+    const existingCollection = await Collection.findOne({ seedKey: cs.key }).select("_id").lean();
+    if (existingCollection) {
+      collectionId = existingCollection._id as Types.ObjectId;
+    } else {
+      const created = await Collection.create({
+        seedKey: cs.key,
+        ownerId: demo,
+        title: cs.title,
+        isShared: cs.isShared,
+      });
+      collectionId = created._id as Types.ObjectId;
+    }
+    for (const idx of cs.postIdxs) {
+      const postId = postIds[idx];
+      if (!postId) continue;
+      // Ensure the save exists, then file it (move semantics).
+      await Save.updateOne(
+        { userId: demo, postId },
+        { $setOnInsert: { userId: demo, postId } },
+        { upsert: true },
+      );
+      await Save.updateOne({ userId: demo, postId }, { $set: { collectionId } });
+    }
+  }
+
   // Stories: 10 authors, 1-2 stories each; two close-friends stories.
   const storyAuthors = ["sofia.wanders", "priya.plants", "omar.lens", "lena.moves", "diego.skates", "aisha.cooks", "finn.films", "hana.bakes", "ruby.roams", "maya.frames"];
   let storyIdx = 0;
@@ -531,7 +565,7 @@ async function main() {
   }
 
   // Counts table.
-  const [userCount, postCount, commentCount, likeCount, saveCount, followCount, storyCount, notifCount, convCount, msgCount] =
+  const [userCount, postCount, commentCount, likeCount, saveCount, followCount, storyCount, notifCount, convCount, msgCount, collectionCount] =
     await Promise.all([
       User.countDocuments({}),
       Post.countDocuments({}),
@@ -543,6 +577,7 @@ async function main() {
       Notification.countDocuments({}),
       Conversation.countDocuments({}),
       Message.countDocuments({}),
+      Collection.countDocuments({}),
     ]);
   console.log("Seed complete (idempotent — safe to re-run):");
   console.log(`  users:          ${userCount}`);
@@ -555,6 +590,7 @@ async function main() {
   console.log(`  notifications:  ${notifCount}`);
   console.log(`  conversations:  ${convCount}`);
   console.log(`  messages:       ${msgCount}`);
+  console.log(`  collections:    ${collectionCount}`);
   console.log(`Demo account: maya.frames@example.test / ${DEMO_PASSWORD} (also every seeded user shares this password)`);
   process.exit(0);
 }

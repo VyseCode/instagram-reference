@@ -393,6 +393,72 @@ async function main() {
     await req(jar, "PATCH", "/api/users/me", { isPrivate: false });
   }
 
+  // Saved collections (issue #8): CRUD, filing, sharing, ownership hiding
+  {
+    const created = await req(jar, "POST", "/api/users/me/collections", { title: "Smoke inspo", isShared: false });
+    assert(created.status === 201 && created.json?.data?.collection?.id, "POST collection 201", `${created.status} ${created.text.slice(0, 300)}`);
+    const colId = created.json.data.collection.id;
+    assert(created.json.data.collection.title === "Smoke inspo" && created.json.data.collection.postCount === 0, "collection starts empty");
+    const emptyTitle = await req(jar, "POST", "/api/users/me/collections", { title: "   " });
+    assert(emptyTitle.status === 400, "empty collection title 400", `${emptyTitle.status}`);
+    const longTitle = await req(jar, "POST", "/api/users/me/collections", { title: "x".repeat(41) });
+    assert(longTitle.status === 400, "overlong collection title 400", `${longTitle.status}`);
+
+    // Save a post directly into the collection via toggleSave body.
+    const filed = await req(jar, "POST", `/api/posts/${firstPostId}/save`, { collectionId: colId });
+    assert(filed.status === 200 && filed.json?.data?.saved === true && filed.json?.data?.collectionId === colId, "save filed into collection", `${filed.status} ${filed.text.slice(0, 200)}`);
+    // Re-filing the same post is a move, not a duplicate.
+    const refiled = await req(jar, "POST", `/api/posts/${firstPostId}/save`, { collectionId: colId });
+    assert(refiled.status === 200 && refiled.json?.data?.saved === true, "re-file same collection stays saved", `${refiled.status}`);
+
+    const list = await req(jar, "GET", "/api/users/me/collections");
+    const mine = list.json.data.collections.find((c) => c.id === colId);
+    assert(list.status === 200 && mine && mine.postCount === 1, "list shows filed postCount=1", `${list.status} ${list.text.slice(0, 300)}`);
+    assert(mine.covers.length === 1 && mine.covers[0].id === firstPostId, "cover tile is the filed post");
+
+    const postsIn = await req(jar, "GET", `/api/users/me/collections/${colId}/posts?limit=10`);
+    assert(postsIn.status === 200 && postsIn.json.data.posts.some((p) => p.id === firstPostId), "collection posts contain filed post", `${postsIn.status}`);
+
+    // Private collection: another user gets 404 (ownership hiding).
+    const foreignRead = await req(demoJar, "GET", `/api/users/me/collections/${colId}/posts?limit=10`);
+    assert(foreignRead.status === 404, "private collection hidden from non-owner 404", `${foreignRead.status}`);
+    const foreignPatch = await req(demoJar, "PATCH", `/api/users/me/collections/${colId}`, { title: "hijacked" });
+    assert(foreignPatch.status === 404, "foreign PATCH hidden 404", `${foreignPatch.status}`);
+    const foreignFile = await req(demoJar, "POST", `/api/users/me/collections/${colId}/posts/${firstPostId}`);
+    assert(foreignFile.status === 404, "foreign file hidden 404", `${foreignFile.status}`);
+
+    // Filing an unsaved post is rejected 400.
+    const unsavedFile = await req(jar, "POST", `/api/users/me/collections/${colId}/posts/507f1f77bcf86cd799439011`);
+    assert(unsavedFile.status === 400, "filing unsaved post 400", `${unsavedFile.status} ${unsavedFile.text.slice(0, 200)}`);
+
+    // Rename + share: now readable by any logged-in user, still owner-mutable.
+    const renamed = await req(jar, "PATCH", `/api/users/me/collections/${colId}`, { title: "Smoke inspo shared", isShared: true });
+    assert(renamed.status === 200 && renamed.json.data.collection.title === "Smoke inspo shared" && renamed.json.data.collection.isShared === true, "rename + share collection", `${renamed.status} ${renamed.text.slice(0, 200)}`);
+    const sharedRead = await req(demoJar, "GET", `/api/users/me/collections/${colId}/posts?limit=10`);
+    assert(sharedRead.status === 200 && sharedRead.json.data.posts.some((p) => p.id === firstPostId), "shared collection readable by non-owner", `${sharedRead.status}`);
+    const sharedList = await req(demoJar, "GET", `/api/users/${fresh.username}/collections`);
+    assert(sharedList.status === 200 && sharedList.json.data.collections.some((c) => c.id === colId), "shared collection listed on owner profile", `${sharedList.status}`);
+    const foreignPatch2 = await req(demoJar, "PATCH", `/api/users/me/collections/${colId}`, { title: "hijacked again" });
+    assert(foreignPatch2.status === 404, "shared collection still owner-only mutable 404", `${foreignPatch2.status}`);
+
+    // Unfile via DELETE keeps the save in the default Saved view.
+    const unfiled = await req(jar, "DELETE", `/api/users/me/collections/${colId}/posts/${firstPostId}`);
+    assert(unfiled.status === 200 && unfiled.json?.data?.filed === false, "unfile post from collection", `${unfiled.status} ${unfiled.text.slice(0, 200)}`);
+    const savedTab = await req(jar, "GET", `/api/users/${fresh.username}/posts?tab=saved&limit=50`);
+    assert(savedTab.json.data.posts.some((p) => p.id === firstPostId), "unfiled post still in default Saved", `${savedTab.status}`);
+
+    // Re-file, then delete the collection: saves survive (uncategorized).
+    await req(jar, "POST", `/api/users/me/collections/${colId}/posts/${firstPostId}`);
+    const del = await req(jar, "DELETE", `/api/users/me/collections/${colId}`);
+    assert(del.status === 200 && del.json?.data?.deleted === true && del.json?.data?.unfiled === 1, "delete collection unfiles its saves", `${del.status} ${del.text.slice(0, 200)}`);
+    const savedAfter = await req(jar, "GET", `/api/users/${fresh.username}/posts?tab=saved&limit=50`);
+    assert(savedAfter.json.data.posts.some((p) => p.id === firstPostId), "post still saved after collection delete", `${savedAfter.status}`);
+    const goneList = await req(jar, "GET", "/api/users/me/collections");
+    assert(!goneList.json.data.collections.some((c) => c.id === colId), "deleted collection gone from list");
+    const goneRead = await req(jar, "GET", `/api/users/me/collections/${colId}/posts`);
+    assert(goneRead.status === 404, "deleted collection posts 404", `${goneRead.status}`);
+  }
+
   // Logout then reuse -> 401
   {
     const out = await req(jar, "POST", "/api/auth/logout");

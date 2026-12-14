@@ -8,6 +8,9 @@ import {
   createCommentSchema,
   updateProfileSchema,
   searchQuerySchema,
+  createCollectionSchema,
+  updateCollectionSchema,
+  toggleSaveSchema,
 } from "../src/lib/schemas";
 import { parseHashtags, parseMentions } from "../src/lib/services/posts-service";
 import { encodeCursor, decodeCursor, clampLimit } from "../src/lib/pagination";
@@ -185,6 +188,35 @@ describe("follow-request model constants (issue #2)", () => {
   it("updateProfileSchema accepts the isPrivate toggle (drives request flow)", () => {
     assert.equal(updateProfileSchema.parse({ isPrivate: true }).isPrivate, true);
     assert.equal(updateProfileSchema.parse({ isPrivate: false }).isPrivate, false);
+  });
+});
+
+describe("collection schemas (issue #8)", () => {
+  it("createCollectionSchema trims title, defaults isShared false, rejects empty/long/unknown", () => {
+    const v = createCollectionSchema.parse({ title: "  Travel inspo  " });
+    assert.equal(v.title, "Travel inspo");
+    assert.equal(v.isShared, false);
+    assert.throws(() => createCollectionSchema.parse({ title: "   " }));
+    assert.throws(() => createCollectionSchema.parse({ title: "x".repeat(41) }));
+    assert.throws(() => createCollectionSchema.parse({ title: "ok", ownerId: "507f1f77bcf86cd799439011" }));
+  });
+
+  it("updateCollectionSchema rejects empty patch and unknown fields", () => {
+    assert.throws(() => updateCollectionSchema.parse({}));
+    assert.throws(() => updateCollectionSchema.parse({ postCount: 3 }));
+    assert.ok(updateCollectionSchema.parse({ isShared: true }));
+    assert.ok(updateCollectionSchema.parse({ title: "Renamed" }));
+  });
+
+  it("toggleSaveSchema accepts absent/null/objectId collectionId, rejects junk", () => {
+    assert.equal(toggleSaveSchema.parse({}).collectionId, undefined);
+    assert.equal(toggleSaveSchema.parse({ collectionId: null }).collectionId, null);
+    assert.equal(
+      toggleSaveSchema.parse({ collectionId: "507f1f77bcf86cd799439011" }).collectionId,
+      "507f1f77bcf86cd799439011",
+    );
+    assert.throws(() => toggleSaveSchema.parse({ collectionId: "not-an-id" }));
+    assert.throws(() => toggleSaveSchema.parse({ saved: true }));
   });
 });
 
