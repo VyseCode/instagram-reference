@@ -332,6 +332,133 @@ async function main() {
     assert(gone.status === 404, "deleted post 404", `${gone.status}`);
   }
 
+  // Private account follow requests (issue #2): request -> hidden -> accept/decline
+  {
+    // Fresh user goes private, then demo requests to follow.
+    const priv = await req(jar, "PATCH", "/api/users/me", { isPrivate: true });
+    assert(priv.status === 200 && priv.json?.data?.user?.isPrivate === true, "fresh user goes private", `${priv.status} ${priv.text.slice(0, 200)}`);
+    const profBefore = await req(demoJar, "GET", `/api/users/${fresh.username}`);
+    assert(profBefore.status === 200 && profBefore.json.data.user.isPrivate === true, "private profile header visible", `${profBefore.status}`);
+    const followersBefore = profBefore.json.data.user.followerCount;
+    const req1 = await req(demoJar, "POST", `/api/users/${fresh.username}/follow`);
+    assert(req1.status === 200 && req1.json?.data?.requested === true && req1.json?.data?.following === false, "follow private -> requested (not following)", `${req1.status} ${req1.text.slice(0, 200)}`);
+    assert(req1.json.data.followerCount === followersBefore, "pending request does not change followerCount", `${req1.json.data.followerCount} vs ${followersBefore}`);
+    // Requester sees no posts; profile posts tab is the private empty state.
+    const postsAsRequester = await req(demoJar, "GET", `/api/users/${fresh.username}/posts?tab=posts&limit=10`);
+    assert(postsAsRequester.status === 200 && postsAsRequester.json.data.posts.length === 0 && postsAsRequester.json.data.isPrivate === true, "requester sees no private posts", `${postsAsRequester.status} ${postsAsRequester.text.slice(0, 200)}`);
+    // Owner sees the pending request + a follow_request notification.
+    const list = await req(jar, "GET", "/api/users/me/follow-requests?limit=10");
+    assert(list.status === 200 && list.json.data.requests.some((r) => r.user.username === "maya.frames"), "owner lists pending request", `${list.status} ${list.text.slice(0, 300)}`);
+    const notifs = await req(jar, "GET", "/api/notifications?limit=10");
+    assert(notifs.json.data.notifications.some((n) => n.type === "follow_request"), "owner gets follow_request notification", `${notifs.text.slice(0, 300)}`);
+    // Non-owner cannot decide someone else's request (ownership-hiding 404).
+    const sofiaJar2 = new Jar();
+    await req(sofiaJar2, "POST", "/api/auth/login", { email: "sofia.wanders@example.test", password: "Demo1234!" });
+    const foreign = await req(sofiaJar2, "POST", "/api/users/me/follow-requests/maya.frames/accept");
+    assert(foreign.status === 404, "foreign accept hidden 404", `${foreign.status}`);
+    // Accept -> counts move once, requester now sees posts.
+    const acc = await req(jar, "POST", "/api/users/me/follow-requests/maya.frames/accept");
+    assert(acc.status === 200 && acc.json?.data?.following === true, "owner accepts request", `${acc.status} ${acc.text.slice(0, 200)}`);
+    assert(acc.json.data.followerCount === followersBefore + 1, "accept increments followerCount once", `${acc.json.data.followerCount} vs ${followersBefore}`);
+    const again = await req(jar, "POST", "/api/users/me/follow-requests/maya.frames/accept");
+    assert(again.status === 404, "double accept 404 (no double count)", `${again.status}`);
+    const profAfter = await req(demoJar, "GET", `/api/users/${fresh.username}`);
+    assert(profAfter.json.data.isFollowing === true && profAfter.json.data.requested === false, "requester isFollowing after accept", `${profAfter.text.slice(0, 200)}`);
+    // Decline path: fresh user requests demo (demo is public -> accepted follow,
+    // so instead verify decline on a second private requester below).
+    const priv2Jar = new Jar();
+    const suffix2 = `${Date.now().toString(36)}${Math.floor(Math.random() * 1e6)}`;
+    await req(priv2Jar, "POST", "/api/auth/register", { email: `priv2.${suffix2}@example.test`, password: "SmokePass123!", username: `priv2.${suffix2}`.slice(0, 30), displayName: "Private Two" });
+    await req(priv2Jar, "PATCH", "/api/users/me", { isPrivate: true });
+    const me2 = await req(priv2Jar, "GET", "/api/auth/me");
+    const priv2Name = me2.json.data.user.username;
+    const req2 = await req(demoJar, "POST", `/api/users/${priv2Name}/follow`);
+    assert(req2.json?.data?.requested === true, "second private request created", `${req2.status}`);
+    const dec = await req(priv2Jar, "POST", "/api/users/me/follow-requests/maya.frames/decline");
+    assert(dec.status === 200 && dec.json?.data?.declined === true, "owner declines request", `${dec.status} ${dec.text.slice(0, 200)}`);
+    const profDeclined = await req(demoJar, "GET", `/api/users/${priv2Name}`);
+    assert(profDeclined.json.data.isFollowing === false && profDeclined.json.data.requested === false, "declined requester not following/requested", `${profDeclined.text.slice(0, 200)}`);
+    const reReq = await req(demoJar, "POST", `/api/users/${priv2Name}/follow`);
+    assert(reReq.json?.data?.requested === true, "declined requester can re-request", `${reReq.status}`);
+    const cancel = await req(demoJar, "POST", `/api/users/${priv2Name}/follow`);
+    assert(cancel.json?.data?.requested === false && cancel.json?.data?.following === false, "toggle cancels pending request", `${cancel.status} ${cancel.text.slice(0, 200)}`);
+    // Going public auto-accepts pending requests.
+    const req3 = await req(demoJar, "POST", `/api/users/${priv2Name}/follow`);
+    assert(req3.json?.data?.requested === true, "re-request before going public", `${req3.status}`);
+    const pub = await req(priv2Jar, "PATCH", "/api/users/me", { isPrivate: false });
+    assert(pub.status === 200 && pub.json?.data?.user?.isPrivate === false, "owner goes public", `${pub.status}`);
+    const profPublic = await req(demoJar, "GET", `/api/users/${priv2Name}`);
+    assert(profPublic.json.data.isFollowing === true && profPublic.json.data.requested === false, "going public auto-accepts pending request", `${profPublic.text.slice(0, 200)}`);
+    // Restore fresh user to public for later smoke steps.
+    await req(jar, "PATCH", "/api/users/me", { isPrivate: false });
+  }
+
+  // Saved collections (issue #8): CRUD, filing, sharing, ownership hiding
+  {
+    const created = await req(jar, "POST", "/api/users/me/collections", { title: "Smoke inspo", isShared: false });
+    assert(created.status === 201 && created.json?.data?.collection?.id, "POST collection 201", `${created.status} ${created.text.slice(0, 300)}`);
+    const colId = created.json.data.collection.id;
+    assert(created.json.data.collection.title === "Smoke inspo" && created.json.data.collection.postCount === 0, "collection starts empty");
+    const emptyTitle = await req(jar, "POST", "/api/users/me/collections", { title: "   " });
+    assert(emptyTitle.status === 400, "empty collection title 400", `${emptyTitle.status}`);
+    const longTitle = await req(jar, "POST", "/api/users/me/collections", { title: "x".repeat(41) });
+    assert(longTitle.status === 400, "overlong collection title 400", `${longTitle.status}`);
+
+    // Save a post directly into the collection via toggleSave body.
+    const filed = await req(jar, "POST", `/api/posts/${firstPostId}/save`, { collectionId: colId });
+    assert(filed.status === 200 && filed.json?.data?.saved === true && filed.json?.data?.collectionId === colId, "save filed into collection", `${filed.status} ${filed.text.slice(0, 200)}`);
+    // Re-filing the same post is a move, not a duplicate.
+    const refiled = await req(jar, "POST", `/api/posts/${firstPostId}/save`, { collectionId: colId });
+    assert(refiled.status === 200 && refiled.json?.data?.saved === true, "re-file same collection stays saved", `${refiled.status}`);
+
+    const list = await req(jar, "GET", "/api/users/me/collections");
+    const mine = list.json.data.collections.find((c) => c.id === colId);
+    assert(list.status === 200 && mine && mine.postCount === 1, "list shows filed postCount=1", `${list.status} ${list.text.slice(0, 300)}`);
+    assert(mine.covers.length === 1 && mine.covers[0].id === firstPostId, "cover tile is the filed post");
+
+    const postsIn = await req(jar, "GET", `/api/users/me/collections/${colId}/posts?limit=10`);
+    assert(postsIn.status === 200 && postsIn.json.data.posts.some((p) => p.id === firstPostId), "collection posts contain filed post", `${postsIn.status}`);
+
+    // Private collection: another user gets 404 (ownership hiding).
+    const foreignRead = await req(demoJar, "GET", `/api/users/me/collections/${colId}/posts?limit=10`);
+    assert(foreignRead.status === 404, "private collection hidden from non-owner 404", `${foreignRead.status}`);
+    const foreignPatch = await req(demoJar, "PATCH", `/api/users/me/collections/${colId}`, { title: "hijacked" });
+    assert(foreignPatch.status === 404, "foreign PATCH hidden 404", `${foreignPatch.status}`);
+    const foreignFile = await req(demoJar, "POST", `/api/users/me/collections/${colId}/posts/${firstPostId}`);
+    assert(foreignFile.status === 404, "foreign file hidden 404", `${foreignFile.status}`);
+
+    // Filing an unsaved post is rejected 400.
+    const unsavedFile = await req(jar, "POST", `/api/users/me/collections/${colId}/posts/507f1f77bcf86cd799439011`);
+    assert(unsavedFile.status === 400, "filing unsaved post 400", `${unsavedFile.status} ${unsavedFile.text.slice(0, 200)}`);
+
+    // Rename + share: now readable by any logged-in user, still owner-mutable.
+    const renamed = await req(jar, "PATCH", `/api/users/me/collections/${colId}`, { title: "Smoke inspo shared", isShared: true });
+    assert(renamed.status === 200 && renamed.json.data.collection.title === "Smoke inspo shared" && renamed.json.data.collection.isShared === true, "rename + share collection", `${renamed.status} ${renamed.text.slice(0, 200)}`);
+    const sharedRead = await req(demoJar, "GET", `/api/users/me/collections/${colId}/posts?limit=10`);
+    assert(sharedRead.status === 200 && sharedRead.json.data.posts.some((p) => p.id === firstPostId), "shared collection readable by non-owner", `${sharedRead.status}`);
+    const sharedList = await req(demoJar, "GET", `/api/users/${fresh.username}/collections`);
+    assert(sharedList.status === 200 && sharedList.json.data.collections.some((c) => c.id === colId), "shared collection listed on owner profile", `${sharedList.status}`);
+    const foreignPatch2 = await req(demoJar, "PATCH", `/api/users/me/collections/${colId}`, { title: "hijacked again" });
+    assert(foreignPatch2.status === 404, "shared collection still owner-only mutable 404", `${foreignPatch2.status}`);
+
+    // Unfile via DELETE keeps the save in the default Saved view.
+    const unfiled = await req(jar, "DELETE", `/api/users/me/collections/${colId}/posts/${firstPostId}`);
+    assert(unfiled.status === 200 && unfiled.json?.data?.filed === false, "unfile post from collection", `${unfiled.status} ${unfiled.text.slice(0, 200)}`);
+    const savedTab = await req(jar, "GET", `/api/users/${fresh.username}/posts?tab=saved&limit=50`);
+    assert(savedTab.json.data.posts.some((p) => p.id === firstPostId), "unfiled post still in default Saved", `${savedTab.status}`);
+
+    // Re-file, then delete the collection: saves survive (uncategorized).
+    await req(jar, "POST", `/api/users/me/collections/${colId}/posts/${firstPostId}`);
+    const del = await req(jar, "DELETE", `/api/users/me/collections/${colId}`);
+    assert(del.status === 200 && del.json?.data?.deleted === true && del.json?.data?.unfiled === 1, "delete collection unfiles its saves", `${del.status} ${del.text.slice(0, 200)}`);
+    const savedAfter = await req(jar, "GET", `/api/users/${fresh.username}/posts?tab=saved&limit=50`);
+    assert(savedAfter.json.data.posts.some((p) => p.id === firstPostId), "post still saved after collection delete", `${savedAfter.status}`);
+    const goneList = await req(jar, "GET", "/api/users/me/collections");
+    assert(!goneList.json.data.collections.some((c) => c.id === colId), "deleted collection gone from list");
+    const goneRead = await req(jar, "GET", `/api/users/me/collections/${colId}/posts`);
+    assert(goneRead.status === 404, "deleted collection posts 404", `${goneRead.status}`);
+  }
+
   // Logout then reuse -> 401
   {
     const out = await req(jar, "POST", "/api/auth/logout");

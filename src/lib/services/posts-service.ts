@@ -1,6 +1,6 @@
 import { Types } from "mongoose";
 import { connectDB } from "@/lib/db";
-import { Post, Like, Save, Comment, User, Notification, Follow } from "@/lib/models";
+import { Post, Like, Save, Comment, User, Notification, Follow, Collection } from "@/lib/models";
 import { ApiError, notFound } from "@/lib/errors";
 import { cursorFilter, decodeCursor, encodeCursor } from "@/lib/pagination";
 import {
@@ -138,7 +138,7 @@ export async function createPost(meId: string, input: CreatePostInput) {
 
 export async function getFeed(meId: string, cursorRaw: string | undefined, limit: number) {
   await connectDB();
-  const following = await Follow.find({ followerId: meId }).select("followeeId").lean();
+  const following = await Follow.find({ followerId: meId, status: "accepted" }).select("followeeId").lean();
   const authorIds = [meId, ...following.map((f) => f.followeeId.toString())];
   const cursor = decodeCursor(cursorRaw);
   const posts = await Post.find({ authorId: { $in: authorIds }, ...cursorFilter(cursor) })
@@ -154,10 +154,28 @@ export async function getFeed(meId: string, cursorRaw: string | undefined, limit
   };
 }
 
+/**
+ * Authors whose content `meId` may not see in discovery surfaces: private
+ * accounts the viewer does not (accepted-)follow. Their own posts stay visible.
+ */
+async function hiddenPrivateAuthorIds(meId: string): Promise<string[]> {
+  const [privates, accepted] = await Promise.all([
+    User.find({ isPrivate: true, _id: { $ne: meId } }).select("_id").lean(),
+    Follow.find({ followerId: meId, status: "accepted" }).select("followeeId").lean(),
+  ]);
+  const followed = new Set(accepted.map((f) => f.followeeId.toString()));
+  return privates.map((u) => u._id.toString()).filter((id) => !followed.has(id));
+}
+
 export async function getExplore(meId: string, cursorRaw: string | undefined, limit: number) {
   await connectDB();
   const cursor = decodeCursor(cursorRaw);
-  const posts = await Post.find({ type: { $ne: "reel" }, ...cursorFilter(cursor) })
+  const hidden = await hiddenPrivateAuthorIds(meId);
+  const posts = await Post.find({
+    type: { $ne: "reel" },
+    ...(hidden.length ? { authorId: { $nin: hidden } } : {}),
+    ...cursorFilter(cursor),
+  })
     .sort({ createdAt: -1, _id: -1 })
     .limit(limit + 1)
     .lean();
@@ -182,7 +200,12 @@ export async function getExplore(meId: string, cursorRaw: string | undefined, li
 export async function getReels(meId: string, cursorRaw: string | undefined, limit: number) {
   await connectDB();
   const cursor = decodeCursor(cursorRaw);
-  const posts = await Post.find({ type: "reel", ...cursorFilter(cursor) })
+  const hidden = await hiddenPrivateAuthorIds(meId);
+  const posts = await Post.find({
+    type: "reel",
+    ...(hidden.length ? { authorId: { $nin: hidden } } : {}),
+    ...cursorFilter(cursor),
+  })
     .sort({ createdAt: -1, _id: -1 })
     .limit(limit + 1)
     .lean();
@@ -214,6 +237,16 @@ export async function getPostById(meId: string, postId: string): Promise<Hydrate
   await connectDB();
   const post = await Post.findById(postId).lean();
   if (!post) throw notFound("Post");
+  // Private author + non-follower: hide existence (ownership-hiding 404).
+  if (post.authorId.toString() !== meId) {
+    const author = await User.findById(post.authorId).select("isPrivate").lean();
+    if (author?.isPrivate) {
+      const accepted = await Follow.findOne({ followerId: meId, followeeId: post.authorId, status: "accepted" })
+        .select("_id")
+        .lean();
+      if (!accepted) throw notFound("Post");
+    }
+  }
   const [hydrated] = await hydratePosts([post] as never, meId);
   return hydrated;
 }
@@ -246,18 +279,36 @@ export async function toggleLike(meId: string, postId: string) {
   return { liked, likeCount: fresh?.likeCount ?? post.likeCount };
 }
 
-export async function toggleSave(meId: string, postId: string) {
+export async function toggleSave(meId: string, postId: string, collectionId?: string | null) {
   await connectDB();
   const post = await Post.findById(postId).select("_id").lean();
   if (!post) throw notFound("Post");
-  const existing = await Save.findOne({ userId: meId, postId }).select("_id").lean();
-  if (existing) {
-    await Save.deleteOne({ _id: existing._id });
-    return { saved: false };
+  // Optional filing target must be one of the caller's own collections.
+  let target: Types.ObjectId | null = null;
+  if (collectionId) {
+    const collection = await Collection.findOne({ _id: collectionId, ownerId: meId }).select("_id").lean();
+    if (!collection) throw notFound("Collection");
+    target = collection._id as Types.ObjectId;
   }
-  await Save.create({ userId: new Types.ObjectId(meId), postId: new Types.ObjectId(postId) });
+  const existing = await Save.findOne({ userId: meId, postId }).select("_id collectionId").lean();
+  if (existing) {
+    // Already saved: an explicit collectionId re-files it (move semantics);
+    // no collectionId means unsave, as before.
+    if (collectionId !== undefined) {
+      await Save.updateOne({ _id: existing._id }, { $set: { collectionId: target } });
+      publish({ type: "post.saved", entity: "post", entityId: postId, actorId: meId });
+      return { saved: true, collectionId: target ? target.toString() : null };
+    }
+    await Save.deleteOne({ _id: existing._id });
+    return { saved: false, collectionId: null };
+  }
+  await Save.create({
+    userId: new Types.ObjectId(meId),
+    postId: new Types.ObjectId(postId),
+    collectionId: target,
+  });
   publish({ type: "post.saved", entity: "post", entityId: postId, actorId: meId });
-  return { saved: true };
+  return { saved: true, collectionId: target ? target.toString() : null };
 }
 
 export async function sharePost(meId: string, postId: string) {
@@ -366,9 +417,18 @@ export async function getComments(meId: string, postId: string, cursorRaw: strin
 
 export async function getUserPosts(meId: string, username: string, tab: string, cursorRaw: string | undefined, limit: number) {
   await connectDB();
-  const user = await User.findOne({ username }).select("_id").lean();
+  const user = await User.findOne({ username }).select("_id isPrivate").lean();
   if (!user) throw notFound("User");
   const cursor = decodeCursor(cursorRaw);
+
+  // Private account: non-followers (incl. pending requesters) see no posts.
+  // The profile header stays visible; the grid renders the private empty state.
+  if (tab === "posts" && user.isPrivate && user._id.toString() !== meId) {
+    const accepted = await Follow.findOne({ followerId: meId, followeeId: user._id, status: "accepted" })
+      .select("_id")
+      .lean();
+    if (!accepted) return { posts: [] as HydratedPost[], nextCursor: null, isPrivate: true };
+  }
 
   if (tab === "saved") {
     if (user._id.toString() !== meId) throw notFound("User");

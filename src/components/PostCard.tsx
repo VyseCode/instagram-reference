@@ -4,6 +4,7 @@ import { useState } from "react";
 import { api, formatCount, timeAgo } from "@/components/api";
 import type { Post } from "@/components/types";
 import { Avatar, IconButton, useToast } from "@/components/ui/primitives";
+import { SaveMenu } from "@/components/SaveMenu";
 import { FilteredScene } from "@/components/MediaCard";
 import {
   BookmarkIcon,
@@ -134,6 +135,7 @@ export function PostCard({
   const [saved, setSaved] = useState(post.savedByMe);
   const [shareCount, setShareCount] = useState(post.shareCount);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [saveMenuOpen, setSaveMenuOpen] = useState(false);
   const isMine = post.author.id === me.id;
 
   async function toggleLike() {
@@ -160,7 +162,7 @@ export function PostCard({
       const res = await api<{ saved: boolean }>(`/api/posts/${post.id}/save`, { method: "POST" });
       setSaved(res.saved);
       onChanged?.({ ...post, savedByMe: res.saved });
-      toast(res.saved ? "Saved to your collection" : "Removed from saved");
+      toast(res.saved ? "Saved" : "Removed from saved");
     } catch {
       setSaved(prev);
       toast("Could not update save. Try again.", "error");
@@ -256,6 +258,16 @@ export function PostCard({
               >
                 Copy link (simulated)
               </button>
+              <button
+                type="button"
+                className="w-full px-4 py-3 text-left text-sm hover:bg-[var(--bg-hover)]"
+                onClick={() => {
+                  setMenuOpen(false);
+                  setSaveMenuOpen(true);
+                }}
+              >
+                Save to…
+              </button>
             </div>
           ) : null}
         </div>
@@ -302,6 +314,16 @@ export function PostCard({
       {post.altText ? (
         <p className="pt-1 text-xs text-[var(--text-muted)]">Alt text: {post.altText}</p>
       ) : null}
+
+      <SaveMenu
+        postId={post.id}
+        open={saveMenuOpen}
+        onClose={() => setSaveMenuOpen(false)}
+        onSaved={() => {
+          setSaved(true);
+          onChanged?.({ ...post, savedByMe: true });
+        }}
+      />
     </article>
   );
 }

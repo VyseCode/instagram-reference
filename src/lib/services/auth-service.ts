@@ -1,7 +1,7 @@
 import bcrypt from "bcryptjs";
 import { Types } from "mongoose";
 import { connectDB } from "@/lib/db";
-import { User } from "@/lib/models";
+import { User, Follow } from "@/lib/models";
 import { ApiError, conflict, unauthorized } from "@/lib/errors";
 import { publicUser, type PublicUser } from "@/lib/serialize";
 import type { registerSchema, loginSchema, changePasswordSchema } from "@/lib/schemas";
@@ -84,7 +84,21 @@ export async function updateProfile(userId: string, patch: Record<string, unknow
   if (Object.keys(allowed).length === 0) {
     throw new ApiError("Nothing to update.", 400, "validation");
   }
+  const before = await User.findById(userId).select("isPrivate").lean();
   const user = await User.findByIdAndUpdate(userId, { $set: allowed }, { new: true }).lean();
   if (!user) throw unauthorized();
+  // Going public auto-accepts outstanding follow requests (counts move once,
+  // here). Going private keeps existing accepted followers untouched.
+  if (before && before.isPrivate && allowed.isPrivate === false) {
+    const pending = await Follow.find({ followeeId: userId, status: "pending" }).select("followerId").lean();
+    if (pending.length > 0) {
+      await Follow.updateMany({ followeeId: userId, status: "pending" }, { $set: { status: "accepted" } });
+      const requesterIds = pending.map((p) => p.followerId);
+      await Promise.all([
+        User.updateOne({ _id: userId }, { $inc: { followerCount: pending.length } }),
+        User.updateMany({ _id: { $in: requesterIds } }, { $inc: { followingCount: 1 } }),
+      ]);
+    }
+  }
   return publicUser(user);
 }

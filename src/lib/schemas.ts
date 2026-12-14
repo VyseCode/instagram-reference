@@ -110,6 +110,27 @@ export const updateProfileSchema = z
   .strict()
   .refine((v) => Object.keys(v).length > 0, { message: "Nothing to update." });
 
+export const createCollectionSchema = z
+  .object({
+    title: z.string().trim().min(1, "Collection title cannot be empty.").max(40),
+    isShared: z.boolean().default(false),
+  })
+  .strict();
+
+export const updateCollectionSchema = z
+  .object({
+    title: z.string().trim().min(1, "Collection title cannot be empty.").max(40).optional(),
+    isShared: z.boolean().optional(),
+  })
+  .strict()
+  .refine((v) => Object.keys(v).length > 0, { message: "Nothing to update." });
+
+export const toggleSaveSchema = z
+  .object({
+    collectionId: objectIdSchema.nullable().optional(),
+  })
+  .strict();
+
 export const searchQuerySchema = z.object({
   q: z.string().trim().max(100).default(""),
   limit: z.coerce.number().int().min(1).max(50).default(20),
