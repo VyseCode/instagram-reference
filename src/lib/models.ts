@@ -36,6 +36,7 @@ export const NOTIFICATION_TYPES = [
   "like",
   "comment",
   "follow",
+  "follow_request",
   "mention",
   "remix",
   "story_reply",
@@ -159,16 +160,22 @@ export const Save = (models.Save as Model<SaveDoc> | undefined) ?? model<SaveDoc
 
 /* --------------------------------- Follow --------------------------------- */
 
+export const FOLLOW_STATUSES = ["pending", "accepted"] as const;
+export type FollowStatus = (typeof FOLLOW_STATUSES)[number];
+
 const followSchema = new Schema(
   {
     followerId: { type: Schema.Types.ObjectId, ref: "User", required: true },
     followeeId: { type: Schema.Types.ObjectId, ref: "User", required: true },
+    // "pending" = follow request awaiting a private account owner's decision;
+    // only "accepted" rows confer visibility (posts/stories/feed) and counts.
+    status: { type: String, required: true, enum: FOLLOW_STATUSES, default: "accepted" },
   },
   { timestamps: true, strict: true },
 );
 followSchema.index({ followerId: 1, followeeId: 1 }, { unique: true });
-followSchema.index({ followeeId: 1, createdAt: -1, _id: -1 });
-followSchema.index({ followerId: 1, createdAt: -1, _id: -1 });
+followSchema.index({ followeeId: 1, status: 1, createdAt: -1, _id: -1 });
+followSchema.index({ followerId: 1, status: 1, createdAt: -1, _id: -1 });
 
 export type FollowDoc = WithId<InferSchemaType<typeof followSchema>>;
 export const Follow =
