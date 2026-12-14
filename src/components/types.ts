@@ -96,6 +96,8 @@ export type Message = {
 
 export type Suggestion = { user: PublicUser; reason: string };
 
+export type FollowRequest = { user: PublicUser; requestedAt: string };
+
 export type Insights = {
   totals: { posts: number; likes: number; comments: number; shares: number; followers: number; following: number };
   byHour: { hour: number; likes: number; posts: number }[];
