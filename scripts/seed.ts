@@ -54,7 +54,7 @@ const USER_SEEDS: UserSeed[] = [
   { username: "diego.skates", displayName: "Diego Alvarez", bio: "Skate or nap, no in-between", link: "", avatarHue: 45 },
   { username: "aisha.cooks", displayName: "Aisha Bello", bio: "Recipes from Lagos to London", link: "aishacooks.kitchen", avatarHue: 170 },
   { username: "noah.codes", displayName: "Noah Kim", bio: "Indie dev · building in public", link: "noahkim.dev", avatarHue: 220 },
-  { username: "ivy.reads", displayName: "Ivy Zhang", bio: "Book club host 📚", link: "", avatarHue: 190 },
+  { username: "ivy.reads", displayName: "Ivy Zhang", bio: "Book club host 📚", link: "", avatarHue: 190, isPrivate: true },
   { username: "mateo.rides", displayName: "Mateo Rossi", bio: "Cycling the long way home", link: "", avatarHue: 80 },
   { username: "zara.styles", displayName: "Zara Ahmed", bio: "Thrift flips & vintage finds", link: "zarastyles.co", avatarHue: 350 },
   { username: "finn.films", displayName: "Finn O'Connor", bio: "Short films, long takes 🎬", link: "", avatarHue: 240 },
@@ -137,6 +137,10 @@ async function upsertUser(seed: UserSeed, passwordHash: string) {
         username: seed.username,
         email,
         passwordHash,
+      },
+      // Repair path: seeded profile fields (incl. isPrivate) converge on
+      // every run, so flag changes apply to pre-existing databases too.
+      $set: {
         displayName: seed.displayName,
         bio: seed.bio,
         link: seed.link,
@@ -186,16 +190,36 @@ async function main() {
   for (const pair of followPairs) {
     await Follow.updateOne(
       { followerId: users.get(pair.follower), followeeId: users.get(pair.followee) },
-      { $setOnInsert: { followerId: users.get(pair.follower), followeeId: users.get(pair.followee) } },
+      {
+        $setOnInsert: {
+          followerId: users.get(pair.follower),
+          followeeId: users.get(pair.followee),
+          status: "accepted",
+        },
+      },
       { upsert: true },
     );
   }
-  // Recompute counts from actual Follow docs (idempotent repair path).
+  // Private demo account (ivy.reads): the demo owner has a pending follow
+  // request waiting — visible in her Follow requests / notifications.
+  await Follow.updateOne(
+    { followerId: demo, followeeId: users.get("ivy.reads") },
+    {
+      $setOnInsert: {
+        followerId: demo,
+        followeeId: users.get("ivy.reads"),
+        status: "pending",
+      },
+    },
+    { upsert: true },
+  );
+  // Recompute counts from actual accepted Follow docs (idempotent repair path).
+  // Pending requests never count.
   for (const username of usernames) {
     const id = users.get(username)!;
     const [followerCount, followingCount] = await Promise.all([
-      Follow.countDocuments({ followeeId: id }),
-      Follow.countDocuments({ followerId: id }),
+      Follow.countDocuments({ followeeId: id, status: "accepted" }),
+      Follow.countDocuments({ followerId: id, status: "accepted" }),
     ]);
     await User.updateOne({ _id: id }, { $set: { followerCount, followingCount } });
   }
@@ -407,23 +431,24 @@ async function main() {
   }
 
   // Notifications for demo user: a few likes/comments/follows/mentions.
-  const notifSeeds: { type: "like" | "comment" | "follow" | "mention" | "remix" | "story_reply"; actor: string; postIdx?: number; preview?: string; daysAgo: number }[] = [
+  const notifSeeds: { type: "like" | "comment" | "follow" | "follow_request" | "mention" | "remix" | "story_reply"; actor: string; recipient?: string; postIdx?: number; preview?: string; daysAgo: number }[] = [
     { type: "like", actor: "sofia.wanders", postIdx: 0, daysAgo: 0 },
     { type: "comment", actor: "omar.lens", postIdx: 0, preview: "The light here is unreal!", daysAgo: 0 },
     { type: "follow", actor: "ivy.reads", daysAgo: 1 },
     { type: "mention", actor: "lena.moves", postIdx: 10, preview: "Studio session with @maya.frames — she never misses.", daysAgo: 2 },
     { type: "like", actor: "priya.plants", postIdx: 16, daysAgo: 3 },
     { type: "remix", actor: "sofia.wanders", postIdx: 2, preview: "Remixing this beauty ✨", daysAgo: 4 },
+    { type: "follow_request", actor: "maya.frames", recipient: "ivy.reads", daysAgo: 0 },
   ];
   for (let i = 0; i < notifSeeds.length; i++) {
     const n = notifSeeds[i];
-    const seedKey = `notif:maya:${i}`;
+    const seedKey = `notif:${n.recipient ?? "maya.frames"}:${i}`;
     const existing = await Notification.findOne({ seedKey }).select("_id").lean();
     if (existing) continue;
     const createdAt = new Date(now - n.daysAgo * 86400000 - rand() * 3600000);
     await Notification.create({
       seedKey,
-      userId: demo,
+      userId: users.get(n.recipient ?? "maya.frames"),
       actorId: users.get(n.actor),
       type: n.type,
       postId: n.postIdx !== undefined ? postIds[n.postIdx] : null,

@@ -13,6 +13,7 @@ import { parseHashtags, parseMentions } from "../src/lib/services/posts-service"
 import { encodeCursor, decodeCursor, clampLimit } from "../src/lib/pagination";
 import { escapeRegex, initials } from "../src/lib/serialize";
 import { publicUser } from "../src/lib/serialize";
+import { NOTIFICATION_TYPES, FOLLOW_STATUSES } from "../src/lib/models";
 
 describe("registerSchema", () => {
   it("accepts a valid payload and normalizes email/username", () => {
@@ -168,6 +169,22 @@ describe("escapeRegex / initials", () => {
     assert.equal(initials("Maya Chen"), "MC");
     assert.equal(initials("maya"), "MA");
     assert.equal(initials(""), "?");
+  });
+});
+
+describe("follow-request model constants (issue #2)", () => {
+  it("Follow statuses are pending/accepted with accepted as the public default", () => {
+    assert.deepEqual([...FOLLOW_STATUSES], ["pending", "accepted"]);
+  });
+
+  it("notification types include follow_request alongside follow", () => {
+    assert.ok(NOTIFICATION_TYPES.includes("follow_request"));
+    assert.ok(NOTIFICATION_TYPES.includes("follow"));
+  });
+
+  it("updateProfileSchema accepts the isPrivate toggle (drives request flow)", () => {
+    assert.equal(updateProfileSchema.parse({ isPrivate: true }).isPrivate, true);
+    assert.equal(updateProfileSchema.parse({ isPrivate: false }).isPrivate, false);
   });
 });
 
