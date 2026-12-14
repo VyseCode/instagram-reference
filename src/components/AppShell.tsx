@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "@/components/api";
-import type { MeUser, Post, PublicUser, StoryGroup, Suggestion } from "@/components/types";
+import type { FollowRequest, MeUser, Post, PublicUser, StoryGroup, Suggestion } from "@/components/types";
 import { Avatar, Button, Field, IconButton, Modal, Switch, inputClass, useToast } from "@/components/ui/primitives";
 import { ExploreView, FeedView, ReelsView } from "@/components/FeedViews";
 import { ProfileView } from "@/components/ProfileView";
@@ -29,7 +29,7 @@ import {
 type View = "home" | "explore" | "reels" | "messages" | "profile" | "settings";
 type Panel = "search" | "notifications" | null;
 
-type FollowListUser = { user: PublicUser; isFollowing: boolean; isMe: boolean };
+type FollowListUser = { user: PublicUser; isFollowing: boolean; requested?: boolean; isMe: boolean };
 
 function AuthScreen({ onAuthed }: { onAuthed: (u: MeUser) => void }) {
   const { toast } = useToast();
@@ -150,7 +150,7 @@ function SettingsView({
   onOpenPost: (p: Post) => void;
 }) {
   const { toast } = useToast();
-  const [section, setSection] = useState<"edit" | "notifications" | "privacy" | "security" | "close" | "insights">("edit");
+  const [section, setSection] = useState<"edit" | "notifications" | "privacy" | "security" | "close" | "requests" | "insights">("edit");
   const [displayName, setDisplayName] = useState(me.displayName);
   const [bio, setBio] = useState(me.bio);
   const [link, setLink] = useState(me.link);
@@ -163,6 +163,7 @@ function SettingsView({
   const [closeFriends, setCloseFriends] = useState<PublicUser[]>([]);
   const [closeQuery, setCloseQuery] = useState("");
   const [closeResults, setCloseResults] = useState<PublicUser[]>([]);
+  const [followRequests, setFollowRequests] = useState<FollowRequest[]>([]);
 
   const refreshMe = useCallback(async () => {
     const res = await api<{ user: MeUser | null }>("/api/auth/me");
@@ -175,6 +176,33 @@ function SettingsView({
       .then((r) => setCloseFriends(r.closeFriends))
       .catch(() => setCloseFriends([]));
   }, []);
+
+  const loadFollowRequests = useCallback(async () => {
+    try {
+      const res = await api<{ requests: FollowRequest[] }>("/api/users/me/follow-requests?limit=50");
+      setFollowRequests(res.requests);
+    } catch {
+      setFollowRequests([]);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (section !== "requests") return;
+    const t = window.setTimeout(() => void loadFollowRequests(), 0);
+    return () => window.clearTimeout(t);
+  }, [section, loadFollowRequests]);
+
+  async function decideFollowRequest(user: PublicUser, action: "accept" | "decline") {
+    setFollowRequests((prev) => prev.filter((r) => r.user.id !== user.id));
+    try {
+      await api(`/api/users/me/follow-requests/${user.username}/${action}`, { method: "POST" });
+      toast(action === "accept" ? `Accepted ${user.username}'s follow request` : `Declined ${user.username}'s follow request`);
+      await refreshMe();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : "Could not update follow request.", "error");
+      void loadFollowRequests();
+    }
+  }
 
   useEffect(() => {
     if (closeQuery.trim().length < 2) {
@@ -268,6 +296,7 @@ function SettingsView({
     { id: "privacy", label: "Privacy" },
     { id: "security", label: "Security" },
     { id: "close", label: "Close friends" },
+    { id: "requests", label: "Follow requests" },
     { id: "insights", label: "Insights" },
   ];
 
@@ -348,6 +377,39 @@ function SettingsView({
               <Switch checked={isPrivate} onChange={(v) => void savePrivacy(v)} label="Private account" />
             </div>
             <p className="text-sm text-[var(--text-secondary)]">Signed in as {me.email}. Your session uses an httpOnly cookie; log out from the More menu to end it.</p>
+            <p className="text-sm text-[var(--text-secondary)]">
+              {isPrivate
+                ? "New followers send a request you approve in Follow requests. Turning this off accepts any pending requests."
+                : "When this is on, new followers must be approved before they can see your posts and stories."}
+            </p>
+          </div>
+        ) : section === "requests" ? (
+          <div className="flex max-w-[560px] flex-col gap-4">
+            <h2 className="text-xl font-semibold">Follow requests</h2>
+            <p className="text-sm text-[var(--text-secondary)]">
+              People who asked to follow your {me.isPrivate ? "private" : "account"}. Accepting lets them see your posts and stories.
+            </p>
+            {followRequests.length === 0 ? (
+              <p className="text-sm text-[var(--text-secondary)]">No pending follow requests.</p>
+            ) : (
+              <ul className="flex flex-col gap-1">
+                {followRequests.map((r) => (
+                  <li key={r.user.id} className="flex items-center gap-3 rounded-lg px-2 py-2 hover:bg-[var(--bg-hover)]">
+                    <Avatar user={r.user} size={44} />
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-sm font-semibold">{r.user.username}</span>
+                      <span className="block truncate text-xs text-[var(--text-secondary)]">{r.user.displayName}</span>
+                    </span>
+                    <Button size="sm" onClick={() => void decideFollowRequest(r.user, "accept")}>
+                      Accept
+                    </Button>
+                    <Button size="sm" variant="secondary" onClick={() => void decideFollowRequest(r.user, "decline")}>
+                      Decline
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+            )}
           </div>
         ) : section === "security" ? (
           <form onSubmit={(e) => void changePw(e)} className="flex max-w-[560px] flex-col gap-4">
@@ -455,10 +517,23 @@ function FollowListModal({
   }, [username, kind, toast]);
 
   async function toggle(u: PublicUser) {
-    const was = users.find((x) => x.user.id === u.id)?.isFollowing;
-    setUsers((prev) => prev.map((x) => (x.user.id === u.id ? { ...x, isFollowing: !was } : x)));
+    const entry = users.find((x) => x.user.id === u.id);
+    const wasFollowing = entry?.isFollowing;
+    const wasRequested = entry?.requested;
+    setUsers((prev) =>
+      prev.map((x) =>
+        x.user.id === u.id
+          ? u.isPrivate && !wasFollowing
+            ? { ...x, requested: !wasRequested }
+            : { ...x, isFollowing: !wasFollowing }
+          : x,
+      ),
+    );
     try {
-      await api(`/api/users/${u.username}/follow`, { method: "POST" });
+      const res = await api<{ following: boolean; requested?: boolean }>(`/api/users/${u.username}/follow`, { method: "POST" });
+      setUsers((prev) =>
+        prev.map((x) => (x.user.id === u.id ? { ...x, isFollowing: res.following, requested: Boolean(res.requested) } : x)),
+      );
     } catch (err) {
       toast(err instanceof Error ? err.message : "Could not update follow.", "error");
     }
@@ -479,7 +554,7 @@ function FollowListModal({
           <p className="px-3 py-8 text-center text-sm text-[var(--text-secondary)]">No {kind} yet.</p>
         ) : (
           <ul>
-            {users.map(({ user, isFollowing, isMe }) => (
+            {users.map(({ user, isFollowing, requested, isMe }) => (
               <li key={user.id} className="flex items-center gap-3 px-2 py-2">
                 <button type="button" onClick={() => onOpenProfile(user.username)} aria-label={`View ${user.username}`}>
                   <Avatar user={user} size={44} />
@@ -491,8 +566,8 @@ function FollowListModal({
                   <p className="truncate text-sm text-[var(--text-secondary)]">{user.displayName}</p>
                 </div>
                 {!isMe ? (
-                  <Button variant={isFollowing ? "secondary" : "primary"} size="sm" onClick={() => void toggle(user)}>
-                    {isFollowing ? "Following" : "Follow"}
+                  <Button variant={isFollowing || requested ? "secondary" : "primary"} size="sm" onClick={() => void toggle(user)}>
+                    {isFollowing ? "Following" : requested ? "Requested" : user.isPrivate ? "Request" : "Follow"}
                   </Button>
                 ) : (
                   <span className="text-xs text-[var(--text-muted)]">You</span>

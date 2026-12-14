@@ -24,37 +24,71 @@ export async function getProfile(meId: string, username: string) {
   const user = await User.findOne({ username }).lean();
   if (!user) throw notFound("User");
   const isMe = user._id.toString() === meId;
-  const following = isMe
-    ? false
-    : Boolean(await Follow.findOne({ followerId: meId, followeeId: user._id }).select("_id").lean());
+  const row = isMe
+    ? null
+    : await Follow.findOne({ followerId: meId, followeeId: user._id }).select("status").lean();
   return {
     user: publicUser(user),
     isMe,
-    isFollowing: following,
+    isFollowing: row?.status === "accepted",
+    requested: row?.status === "pending",
     isCloseFriend: false,
   };
 }
 
+/**
+ * True when `viewerId` may see `authorId`'s private content: the author
+ * themselves, or an accepted follower. Pending requests confer nothing.
+ */
+export async function canViewPrivateContent(viewerId: string, authorId: string): Promise<boolean> {
+  if (viewerId === authorId) return true;
+  const row = await Follow.findOne({ followerId: viewerId, followeeId: authorId, status: "accepted" })
+    .select("_id")
+    .lean();
+  return Boolean(row);
+}
+
 export async function toggleFollow(meId: string, username: string) {
   await connectDB();
-  const target = await User.findOne({ username }).select("_id followerCount").lean();
+  const target = await User.findOne({ username }).select("_id isPrivate followerCount").lean();
   if (!target) throw notFound("User");
   if (target._id.toString() === meId) {
     throw new ApiError("You cannot follow yourself.", 400, "validation");
   }
-  const existing = await Follow.findOne({ followerId: meId, followeeId: target._id }).select("_id").lean();
-  let following: boolean;
+  const existing = await Follow.findOne({ followerId: meId, followeeId: target._id }).select("_id status").lean();
+  let following = false;
+  let requested = false;
   if (existing) {
+    // Unfollow (accepted) or cancel request (pending). Only accepted rows
+    // ever moved the counters, so only they move them back.
     await Follow.deleteOne({ _id: existing._id });
-    await Promise.all([
-      User.updateOne({ _id: target._id }, { $inc: { followerCount: -1 } }),
-      User.updateOne({ _id: meId }, { $inc: { followingCount: -1 } }),
-    ]);
-    following = false;
+    if (existing.status === "accepted") {
+      await Promise.all([
+        User.updateOne({ _id: target._id }, { $inc: { followerCount: -1 } }),
+        User.updateOne({ _id: meId }, { $inc: { followingCount: -1 } }),
+      ]);
+    }
+    publish({ type: "user.unfollowed", entity: "user", entityId: target._id.toString(), actorId: meId });
+  } else if (target.isPrivate) {
+    // Private target: create a pending request. No counts, no visibility —
+    // the owner decides via accept/decline (see below).
+    await Follow.create({
+      followerId: new Types.ObjectId(meId),
+      followeeId: target._id,
+      status: "pending",
+    });
+    await Notification.create({
+      userId: target._id,
+      actorId: new Types.ObjectId(meId),
+      type: "follow_request",
+    });
+    requested = true;
+    publish({ type: "user.follow_requested", entity: "user", entityId: target._id.toString(), actorId: meId });
   } else {
     await Follow.create({
       followerId: new Types.ObjectId(meId),
       followeeId: target._id,
+      status: "accepted",
     });
     await Promise.all([
       User.updateOne({ _id: target._id }, { $inc: { followerCount: 1 } }),
@@ -66,10 +100,73 @@ export async function toggleFollow(meId: string, username: string) {
       type: "follow",
     });
     following = true;
+    publish({ type: "user.followed", entity: "user", entityId: target._id.toString(), actorId: meId });
   }
   const fresh = await User.findById(target._id).select("followerCount").lean();
-  publish({ type: following ? "user.followed" : "user.unfollowed", entity: "user", entityId: target._id.toString(), actorId: meId });
-  return { following, followerCount: fresh?.followerCount ?? target.followerCount };
+  return { following, requested, followerCount: fresh?.followerCount ?? target.followerCount };
+}
+
+/* ---------------------------- Follow requests ----------------------------- */
+
+export type FollowRequest = { user: PublicUser; requestedAt: string };
+
+export async function getFollowRequests(meId: string, cursorRaw: string | undefined, limit: number) {
+  await connectDB();
+  const cursor = decodeCursor(cursorRaw);
+  const rows = await Follow.find({ followeeId: meId, status: "pending", ...cursorFilter(cursor) })
+    .sort({ createdAt: -1, _id: -1 })
+    .limit(limit + 1)
+    .lean();
+  const hasMore = rows.length > limit;
+  const page = hasMore ? rows.slice(0, limit) : rows;
+  const last = page[page.length - 1];
+  const users = await loadUsers(page.map((r) => r.followerId.toString()));
+  const requests: FollowRequest[] = page
+    .map((r) => users.get(r.followerId.toString()))
+    .filter(Boolean)
+    .map((u) => ({ user: publicUser(u as UserDoc), requestedAt: (page.find((r) => r.followerId.toString() === u!._id.toString())?.createdAt as Date).toISOString() }));
+  return {
+    requests,
+    nextCursor: hasMore && last ? encodeCursor(last.createdAt, last._id.toString()) : null,
+  };
+}
+
+async function loadPendingRequest(meId: string, username: string) {
+  const requester = await User.findOne({ username }).select("_id").lean();
+  if (!requester) throw notFound("Follow request");
+  const row = await Follow.findOne({ followerId: requester._id, followeeId: meId, status: "pending" })
+    .select("_id followerId")
+    .lean();
+  // Ownership hiding: a missing/foreign/already-decided request is a 404.
+  if (!row) throw notFound("Follow request");
+  return { requesterId: requester._id as Types.ObjectId, rowId: row._id as Types.ObjectId };
+}
+
+export async function acceptFollowRequest(meId: string, username: string) {
+  await connectDB();
+  const { requesterId, rowId } = await loadPendingRequest(meId, username);
+  const flipped = await Follow.updateOne({ _id: rowId, status: "pending" }, { $set: { status: "accepted" } });
+  if (flipped.modifiedCount === 0) throw notFound("Follow request");
+  await Promise.all([
+    User.updateOne({ _id: meId }, { $inc: { followerCount: 1 } }),
+    User.updateOne({ _id: requesterId }, { $inc: { followingCount: 1 } }),
+  ]);
+  await Notification.create({
+    userId: requesterId,
+    actorId: new Types.ObjectId(meId),
+    type: "follow",
+  });
+  publish({ type: "user.follow_accepted", entity: "user", entityId: requesterId.toString(), actorId: meId });
+  const fresh = await User.findById(meId).select("followerCount").lean();
+  return { following: true, followerCount: fresh?.followerCount ?? 0 };
+}
+
+export async function declineFollowRequest(meId: string, username: string) {
+  await connectDB();
+  const { rowId } = await loadPendingRequest(meId, username);
+  await Follow.deleteOne({ _id: rowId });
+  publish({ type: "user.follow_declined", entity: "user", entityId: meId, actorId: meId });
+  return { declined: true };
 }
 
 export async function getFollowList(meId: string, username: string, kind: "followers" | "following", cursorRaw: string | undefined, limit: number) {
@@ -77,17 +174,18 @@ export async function getFollowList(meId: string, username: string, kind: "follo
   const user = await User.findOne({ username }).select("_id").lean();
   if (!user) throw notFound("User");
   const cursor = decodeCursor(cursorRaw);
+  // Only accepted follows are public relationships; pending requests never list.
   const filter =
     kind === "followers"
-      ? { followeeId: user._id, ...cursorFilter(cursor) }
-      : { followerId: user._id, ...cursorFilter(cursor) };
+      ? { followeeId: user._id, status: "accepted" as const, ...cursorFilter(cursor) }
+      : { followerId: user._id, status: "accepted" as const, ...cursorFilter(cursor) };
   const rows = await Follow.find(filter).sort({ createdAt: -1, _id: -1 }).limit(limit + 1).lean();
   const hasMore = rows.length > limit;
   const page = hasMore ? rows.slice(0, limit) : rows;
   const last = page[page.length - 1];
   const ids = page.map((r) => (kind === "followers" ? r.followerId : r.followeeId).toString());
   const users = await loadUsers(ids);
-  const myFollows = await Follow.find({ followerId: meId, followeeId: { $in: ids } }).select("followeeId").lean();
+  const myFollows = await Follow.find({ followerId: meId, followeeId: { $in: ids }, status: "accepted" }).select("followeeId").lean();
   const followingSet = new Set(myFollows.map((f) => f.followeeId.toString()));
   const list = ids
     .map((id) => users.get(id))
@@ -109,13 +207,13 @@ export async function getSuggestions(meId: string, limit = 5): Promise<Suggestio
   await connectDB();
   const me = await User.findById(meId).select("_id closeFriends").lean();
   if (!me) return [];
-  const following = await Follow.find({ followerId: meId }).select("followeeId").lean();
+  const following = await Follow.find({ followerId: meId, status: "accepted" }).select("followeeId").lean();
   const followingIds = new Set(following.map((f) => f.followeeId.toString()));
 
   // Candidates: people followed by people I follow (friends of friends), plus popular accounts.
   const myFolloweeIds = [...followingIds];
   const secondDegree = myFolloweeIds.length
-    ? await Follow.find({ followerId: { $in: myFolloweeIds } }).select("followerId followeeId").lean()
+    ? await Follow.find({ followerId: { $in: myFolloweeIds }, status: "accepted" }).select("followerId followeeId").lean()
     : [];
   const viaMap = new Map<string, string[]>();
   for (const row of secondDegree) {
@@ -205,7 +303,7 @@ export async function getStories(meId: string): Promise<{ author: PublicUser; st
   await connectDB();
   const me = await User.findById(meId).select("_id closeFriends").lean();
   if (!me) return [];
-  const following = await Follow.find({ followerId: meId }).select("followeeId").lean();
+  const following = await Follow.find({ followerId: meId, status: "accepted" }).select("followeeId").lean();
   const authorIds = [meId, ...following.map((f) => f.followeeId.toString())];
 
   const now = new Date();
@@ -264,6 +362,13 @@ export async function getStories(meId: string): Promise<{ author: PublicUser; st
 async function loadVisibleStory(meId: string, storyId: string) {
   const story = await Story.findById(storyId).lean();
   if (!story || story.expiresAt <= new Date()) throw notFound("Story");
+  // Private authors: only accepted followers (or the author) may see stories.
+  if (story.authorId.toString() !== meId) {
+    const author = await User.findById(story.authorId).select("isPrivate").lean();
+    if (author?.isPrivate && !(await canViewPrivateContent(meId, story.authorId.toString()))) {
+      throw notFound("Story");
+    }
+  }
   if (story.audience === "close" && story.authorId.toString() !== meId) {
     const author = await User.findById(story.authorId).select("closeFriends").lean();
     const cf = (author?.closeFriends ?? []).map((c: Types.ObjectId) => c.toString());
@@ -412,7 +517,7 @@ export async function searchAll(meId: string, q: string, limit: number) {
   ]);
   const ids = users.map((u) => u._id.toString());
   const follows = ids.length
-    ? await Follow.find({ followerId: meId, followeeId: { $in: ids } }).select("followeeId").lean()
+    ? await Follow.find({ followerId: meId, followeeId: { $in: ids }, status: "accepted" }).select("followeeId").lean()
     : [];
   return {
     users: users.map((u) => publicUser(u as never)),

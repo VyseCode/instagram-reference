@@ -23,19 +23,21 @@ export function ProfileView({
   onEditProfile: () => void;
 }) {
   const { toast } = useToast();
-  const [profile, setProfile] = useState<{ user: PublicUser; isMe: boolean; isFollowing: boolean } | null>(null);
+  const [profile, setProfile] = useState<{ user: PublicUser; isMe: boolean; isFollowing: boolean; requested?: boolean } | null>(null);
   const [tab, setTab] = useState<"posts" | "saved" | "liked">("posts");
   const [posts, setPosts] = useState<Post[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [following, setFollowing] = useState(false);
+  const [requested, setRequested] = useState(false);
   const [followerCount, setFollowerCount] = useState(0);
 
   const loadProfile = useCallback(async () => {
     try {
-      const res = await api<{ user: PublicUser; isMe: boolean; isFollowing: boolean }>(`/api/users/${username}`);
+      const res = await api<{ user: PublicUser; isMe: boolean; isFollowing: boolean; requested?: boolean }>(`/api/users/${username}`);
       setProfile(res);
       setFollowing(res.isFollowing);
+      setRequested(Boolean(res.requested));
       setFollowerCount(res.user.followerCount);
       setError(null);
     } catch (err) {
@@ -70,16 +72,36 @@ export function ProfileView({
 
   async function toggleFollow() {
     if (!profile) return;
-    const prev = following;
-    setFollowing(!following);
-    setFollowerCount(followerCount + (following ? -1 : 1));
+    const prevFollowing = following;
+    const prevRequested = requested;
+    const prevCount = followerCount;
+    // Optimistic: private accounts go to "Requested" (no count change);
+    // public accounts toggle Following with the count.
+    if (profile.user.isPrivate && !following) {
+      setRequested(!requested);
+    } else {
+      setFollowing(!following);
+      setFollowerCount(followerCount + (following ? -1 : 1));
+    }
     try {
-      const res = await api<{ following: boolean; followerCount: number }>(`/api/users/${username}/follow`, { method: "POST" });
+      const res = await api<{ following: boolean; requested?: boolean; followerCount: number }>(`/api/users/${username}/follow`, { method: "POST" });
       setFollowing(res.following);
+      setRequested(Boolean(res.requested));
       setFollowerCount(res.followerCount);
-      toast(res.following ? `Following ${username}` : `Unfollowed ${username}`);
+      toast(
+        res.following
+          ? `Following ${username}`
+          : res.requested
+            ? `Follow request sent to ${username}`
+            : prevRequested
+              ? `Follow request cancelled`
+              : `Unfollowed ${username}`,
+      );
+      if (res.requested || prevRequested) void loadPosts();
     } catch (err) {
-      setFollowing(prev);
+      setFollowing(prevFollowing);
+      setRequested(prevRequested);
+      setFollowerCount(prevCount);
       toast(err instanceof Error ? err.message : "Could not update follow.", "error");
     }
   }
@@ -120,8 +142,8 @@ export function ProfileView({
               </>
             ) : (
               <>
-                <Button size="sm" variant={following ? "secondary" : "primary"} onClick={() => void toggleFollow()}>
-                  {following ? "Following" : "Follow"}
+                <Button size="sm" variant={following || requested ? "secondary" : "primary"} onClick={() => void toggleFollow()}>
+                  {following ? "Following" : requested ? "Requested" : user.isPrivate ? "Request" : "Follow"}
                 </Button>
                 <Button variant="secondary" size="sm" onClick={() => onMessage(user)}>
                   Message
@@ -197,18 +219,29 @@ export function ProfileView({
             ))}
           </div>
         ) : posts.length === 0 ? (
-          <EmptyState
-            title={tab === "saved" ? "No saved posts yet" : tab === "liked" ? "No liked posts yet" : "No posts yet"}
-            body={
-              tab === "saved"
-                ? "Save photos and reels to see them here."
-                : tab === "liked"
-                  ? "Posts you like will show up here."
-                  : isMe
-                    ? "Share your first photo or reel to get started."
-                    : "This account hasn't posted yet."
-            }
-          />
+          user.isPrivate && !isMe && !following ? (
+            <EmptyState
+              title="This account is private"
+              body={
+                requested
+                  ? "Follow request sent. You'll see their posts once they accept."
+                  : "Follow this account to see their posts and stories."
+              }
+            />
+          ) : (
+            <EmptyState
+              title={tab === "saved" ? "No saved posts yet" : tab === "liked" ? "No liked posts yet" : "No posts yet"}
+              body={
+                tab === "saved"
+                  ? "Save photos and reels to see them here."
+                  : tab === "liked"
+                    ? "Posts you like will show up here."
+                    : isMe
+                      ? "Share your first photo or reel to get started."
+                      : "This account hasn't posted yet."
+              }
+            />
+          )
         ) : (
           <div className="grid grid-cols-3 gap-1 pt-2">
             {posts.map((p) => (
