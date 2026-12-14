@@ -149,14 +149,35 @@ const saveSchema = new Schema(
   {
     userId: { type: Schema.Types.ObjectId, ref: "User", required: true },
     postId: { type: Schema.Types.ObjectId, ref: "Post", required: true },
+    // null = uncategorized (default Saved view). A post is saved once per
+    // user and filed in at most one collection.
+    collectionId: { type: Schema.Types.ObjectId, ref: "Collection", default: null },
   },
   { timestamps: true, strict: true },
 );
 saveSchema.index({ userId: 1, postId: 1 }, { unique: true });
 saveSchema.index({ userId: 1, createdAt: -1, _id: -1 });
+saveSchema.index({ userId: 1, collectionId: 1, createdAt: -1, _id: -1 });
 
 export type SaveDoc = WithId<InferSchemaType<typeof saveSchema>>;
 export const Save = (models.Save as Model<SaveDoc> | undefined) ?? model<SaveDoc>("Save", saveSchema);
+
+/* ------------------------------- Collection ------------------------------- */
+
+const collectionSchema = new Schema(
+  {
+    ownerId: { type: Schema.Types.ObjectId, ref: "User", required: true },
+    title: { type: String, required: true, trim: true, maxlength: 40 },
+    isShared: { type: Boolean, default: false },
+    seedKey: { type: String, unique: true, sparse: true },
+  },
+  { timestamps: true, strict: true },
+);
+collectionSchema.index({ ownerId: 1, createdAt: -1, _id: -1 });
+
+export type CollectionDoc = WithId<InferSchemaType<typeof collectionSchema>>;
+export const Collection =
+  (models.Collection as Model<CollectionDoc> | undefined) ?? model<CollectionDoc>("Collection", collectionSchema);
 
 /* --------------------------------- Follow --------------------------------- */
 
